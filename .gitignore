@@ -1,0 +1,30 @@
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Zig compiled binaries & build artifacts
+/scanner
+*.o
+.zig-cache/
+zig-out/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime targets, logs & audit reports
+/targets/
+watchlist.jsonl
+audit_report.json
+gitleaks_tmp.json
+*.log
+
+# Editor & OS files
+*.sublime-workspace
+.DS_Store
+
