@@ -8,7 +8,7 @@ const SinkKind = enum(u8) {
     sql_query,
 };
 
-// Structure of Arrays (SoA): each attribute lives in its own contiguous array (9 bytes per hit)
+// Structure of Arrays (SoA): 9 bytes per candidate in contiguous memory
 const Candidate = struct {
     file_idx: u32,
     line_num: u32,
@@ -20,21 +20,98 @@ const SinkRule = struct {
     kind: SinkKind,
 };
 
-// Compile-time rule table separating data from execution flow
 const SINK_RULES = [_]SinkRule{
+    // Command / Process Execution
     .{ .pattern = "subprocess.", .kind = .exec_proc },
     .{ .pattern = "os.system", .kind = .exec_proc },
+    .{ .pattern = "os.popen", .kind = .exec_proc },
+    .{ .pattern = "shell=True", .kind = .exec_proc },
     .{ .pattern = "child_process", .kind = .exec_proc },
-    .{ .pattern = "execSync", .kind = .exec_proc },
+    .{ .pattern = "execSync(", .kind = .exec_proc },
+    .{ .pattern = "execFile(", .kind = .exec_proc },
+    .{ .pattern = "execFileSync(", .kind = .exec_proc },
+    .{ .pattern = "spawn(", .kind = .exec_proc },
+    .{ .pattern = "spawnSync(", .kind = .exec_proc },
+    .{ .pattern = "Bun.spawn", .kind = .exec_proc },
+    .{ .pattern = "Deno.Command", .kind = .exec_proc },
+
+    // Dynamic Code Evaluation
     .{ .pattern = "eval(", .kind = .eval_code },
     .{ .pattern = "exec(", .kind = .eval_code },
+    .{ .pattern = "compile(", .kind = .eval_code },
+    .{ .pattern = "new Function(", .kind = .eval_code },
+    .{ .pattern = "vm.runIn", .kind = .eval_code },
+
+    // Unsafe Deserialization
     .{ .pattern = "pickle.loads", .kind = .deserialization },
+    .{ .pattern = "pickle.load(", .kind = .deserialization },
     .{ .pattern = "yaml.load(", .kind = .deserialization },
+    .{ .pattern = "marshal.loads", .kind = .deserialization },
+    .{ .pattern = "torch.load(", .kind = .deserialization },
+    .{ .pattern = "joblib.load(", .kind = .deserialization },
+
+    // Arbitrary File I/O / Path Traversal
     .{ .pattern = "fs.readFile", .kind = .file_io },
     .{ .pattern = "fs.writeFile", .kind = .file_io },
+    .{ .pattern = "readFileSync(", .kind = .file_io },
+    .{ .pattern = "writeFileSync(", .kind = .file_io },
+    .{ .pattern = "createReadStream(", .kind = .file_io },
+    .{ .pattern = "createWriteStream(", .kind = .file_io },
+    .{ .pattern = "fs.promises", .kind = .file_io },
+    .{ .pattern = "fs/promises", .kind = .file_io },
+    .{ .pattern = "Bun.file(", .kind = .file_io },
+    .{ .pattern = "Bun.write(", .kind = .file_io },
     .{ .pattern = "send_file(", .kind = .file_io },
     .{ .pattern = "FileResponse(", .kind = .file_io },
+
+    // SQL Execution Sinks
     .{ .pattern = "cursor.execute(", .kind = .sql_query },
+    .{ .pattern = ".executemany(", .kind = .sql_query },
+    .{ .pattern = ".query(", .kind = .sql_query },
+    .{ .pattern = "db.exec(", .kind = .sql_query },
+    .{ .pattern = "db.run(", .kind = .sql_query },
+    .{ .pattern = "db.all(", .kind = .sql_query },
+    .{ .pattern = "db.get(", .kind = .sql_query },
+};
+
+fn buildBucket(comptime byte: u8) []const SinkRule {
+    comptime {
+        var count: usize = 0;
+        for (SINK_RULES) |rule| {
+            if (rule.pattern[0] == byte) count += 1;
+        }
+        var res: [count]SinkRule = undefined;
+        var idx: usize = 0;
+        for (SINK_RULES) |rule| {
+            if (rule.pattern[0] == byte) {
+                res[idx] = rule;
+                idx += 1;
+            }
+        }
+        const final = res;
+        return &final;
+    }
+}
+
+const DISPATCH_TABLE: [256][]const SinkRule = blk: {
+    @setEvalBranchQuota(50_000);
+    var table: [256][]const SinkRule = undefined;
+    for (0..256) |byte| {
+        table[byte] = buildBucket(@intCast(byte));
+    }
+    break :blk table;
+};
+
+const SQL_KEYWORDS = [_][]const u8{
+    "SELECT ",
+    "INSERT INTO ",
+    "UPDATE ",
+    "DELETE FROM ",
+    "DROP TABLE ",
+    "select ",
+    "insert into ",
+    "update ",
+    "delete from ",
 };
 
 const IGNORE_DIRS = [_][]const u8{
@@ -55,6 +132,8 @@ const IGNORE_DIRS = [_][]const u8{
     "vendor",
 };
 
+const MAX_FILE_SIZE = 256 * 1024;
+
 fn isIgnoredDir(name: []const u8) bool {
     for (IGNORE_DIRS) |ignored| {
         if (std.mem.eql(u8, name, ignored)) return true;
@@ -66,25 +145,61 @@ fn isValidExt(name: []const u8) bool {
     if (std.mem.endsWith(u8, name, ".min.js")) return false;
     return std.mem.endsWith(u8, name, ".py") or
         std.mem.endsWith(u8, name, ".js") or
-        std.mem.endsWith(u8, name, ".ts");
+        std.mem.endsWith(u8, name, ".ts") or
+        std.mem.endsWith(u8, name, ".mjs") or
+        std.mem.endsWith(u8, name, ".cjs");
+}
+
+fn hasInterpolatedSql(line: []const u8) bool {
+    const has_js_interp = std.mem.indexOfScalar(u8, line, '`') != null and
+        std.mem.indexOf(u8, line, "${") != null;
+    const has_py_interp = (std.mem.indexOf(u8, line, "f\"") != null or
+        std.mem.indexOf(u8, line, "f'") != null) and
+        std.mem.indexOfScalar(u8, line, '{') != null;
+
+    if (!has_js_interp and !has_py_interp) return false;
+
+    for (SQL_KEYWORDS) |kw| {
+        if (std.mem.indexOf(u8, line, kw) != null) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn detectSink(raw_line: []const u8) ?SinkKind {
-    // Strip leading whitespace and skip commented lines immediately
     const line = std.mem.trimStart(u8, raw_line, " \t\r");
     if (line.len == 0 or line[0] == '#' or std.mem.startsWith(u8, line, "//")) {
         return null;
     }
 
-    for (SINK_RULES) |rule| {
-        if (std.mem.indexOf(u8, line, rule.pattern) != null) {
-            return rule.kind;
+    var saw_brace = false;
+
+    // Single linear pass over the line using comptime first-byte dispatch
+    for (line, 0..) |c, i| {
+        if (c == '{') saw_brace = true;
+
+        const bucket = DISPATCH_TABLE[c];
+        if (bucket.len == 0) continue;
+
+        const rem = line[i..];
+        for (bucket) |rule| {
+            if (rem.len >= rule.pattern.len and
+                std.mem.eql(u8, rem[0..rule.pattern.len], rule.pattern))
+            {
+                return rule.kind;
+            }
         }
     }
+
+    // Only check for interpolated SQL if '{' was actually observed on this line
+    if (saw_brace and hasInterpolatedSql(line)) {
+        return .sql_query;
+    }
+
     return null;
 }
 
-// Slice-batched JSON escaping to minimize writer calls
 fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
     var start: usize = 0;
     for (s, 0..) |c, i| {
@@ -120,7 +235,10 @@ pub fn main(init: std.process.Init) !void {
     var dir = try cwd.openDir(io, target_path, .{ .iterate = true });
     defer dir.close(io);
 
-    // Flat contiguous string pool + u32 offset table (zero pointer overhead, pure DOD/6NF)
+    // Single reusable 256 KB buffer: O(1) memory for file contents across entire walk
+    const file_buf = try alloc.alloc(u8, MAX_FILE_SIZE);
+
+    // Flat contiguous string pool + u32 offset table (pure DOD/6NF)
     var path_bytes: std.ArrayList(u8) = .empty;
     var path_offsets: std.ArrayList(u32) = .empty;
     try path_offsets.append(alloc, 0);
@@ -135,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
         if (entry.kind != .file or !isValidExt(entry.basename)) continue;
 
         var skip = false;
-        var it = std.mem.splitScalar(u8, entry.path, '/');
+        var it = std.mem.splitScalar(u8, entry.path, std.fs.path.sep);
         while (it.next()) |part| {
             if (isIgnoredDir(part)) {
                 skip = true;
@@ -145,10 +263,9 @@ pub fn main(init: std.process.Init) !void {
         if (skip) continue;
 
         const stat = dir.statFile(io, entry.path, .{}) catch continue;
-        // Skip empty files and generated bundles larger than 250 KB
-        if (stat.size > 250 * 1024 or stat.size == 0) continue;
+        if (stat.size > MAX_FILE_SIZE or stat.size == 0) continue;
 
-        const content = dir.readFileAlloc(io, entry.path, alloc, .limited(250 * 1024)) catch continue;
+        const content = dir.readFile(io, entry.path, file_buf) catch continue;
         const file_idx: u32 = @intCast(path_offsets.items.len - 1);
         var registered_file = false;
 

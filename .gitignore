@@ -23,6 +23,8 @@ watchlist.jsonl
 audit_report.json
 gitleaks_tmp.json
 *.log
+seen.tsv
+*.exe
 
 # Editor & OS files
 *.sublime-workspace
